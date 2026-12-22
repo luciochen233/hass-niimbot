@@ -820,6 +820,9 @@ class PrinterClient:
                     generation.value,
                 )
 
+            if model == PrinterModel.D101:
+                # Without Connect, fw 3.15 answers PageStart with DataError.
+                await self.connect_negotiate()
             if generation == PrintGeneration.OLD_D11 and model == PrinterModel.D11:
                 # Model id 512 covers two firmware families that BLE names cannot
                 # tell apart; niimbluelib uses the Connect result to choose.

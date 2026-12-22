@@ -478,3 +478,12 @@ def test_b21_c2b_end_print_retry_honours_cancellation():
         assert RequestCodeEnum.CANCEL_PRINT in types
 
     run(_test())
+
+
+def test_d101_connects_then_uses_d110_sequence():
+    transport = _print(PrinterModel.D101, [NiimbotPacket(CONNECT_ACK, b"\x02")])
+    assert len(_connect_writes(transport)) == 1
+    assert transport.written[0] == bytes.fromhex("03 5555 C1 01 01 C1 AAAA")
+    sent = [p.type for p in transport.written_packets]
+    assert RequestCodeEnum.ALLOW_PRINT_CLEAR in sent
+    assert RequestCodeEnum.SET_QUANTITY in sent
