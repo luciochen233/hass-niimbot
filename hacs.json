@@ -1,6 +1,4 @@
 {
-  "name": "Niimbot",
-  "homeassistant": "2026.8.0",
-  "zip_release": true,
-  "filename": "niimbot.zip"
+  "name": "Niimbot (D101 fork)",
+  "homeassistant": "2026.8.0"
 }
