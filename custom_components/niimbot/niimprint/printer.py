@@ -57,11 +57,8 @@ BLE_WRITE_CHUNK_DELAY = 0.004
 BLE_COALESCE_MAX = 237
 # Pause after each coalesced write; 4 ms lost rows through ESPHome proxies (#156).
 BLE_COALESCED_WRITE_DELAY = 0.012
-# D101 pacing, from a tool that prints reliably on firmware 3.15.
+# Pause after Connect before a D101 is asked anything else.
 D101_CONNECT_SETTLE = 0.5
-D101_ROW_DELAY = 0.01
-D101_PAGE_END_SETTLE = 0.3
-D101_PAGE_END_TRIES = 10
 
 
 SERVICE_UUID = "e7810a71-73ae-499d-8c15-faa9aef0c3f2"
@@ -388,8 +385,8 @@ class BLETransport(BaseTransport):
 
     def __init__(self, client: BleakClient, write_timeout: float = WRITE_TIMEOUT_S):
         self._client = client
-        # D101: every frame is one write without response (see _write_plain).
-        self.plain_writes = False
+        # D101: rows are never joined into larger writes (see write_ble).
+        self.one_row_per_write = False
         self._write_timeout = write_timeout
         # Image writes are acknowledged (ATT write-with-response, no pacing sleeps)
         # on a Bluetooth proxy link whose characteristic accepts them. Decided once
@@ -503,28 +500,7 @@ class BLETransport(BaseTransport):
         return await self.read_notify(timeout)
 
     async def write(self, data: bytes, response=True):
-        if self.plain_writes:
-            return await self._write_plain(data)
         return await self.write_ble(self._write_uuid, data, response)
-
-    async def _write_plain(self, data: bytes) -> None:
-        """One frame per write, never asking for an ATT acknowledgement.
-
-        The D101 (fw 3.15) leaves acknowledged writes unanswered at times, which
-        ends in a dropped link. Its replies are ordinary notifications.
-        """
-        size = max(self._write_payload_limit() or 0, BLE_WRITE_CHUNK_SIZE)
-        for offset in range(0, len(data), size):
-            await guarded_write(
-                self._client,
-                self._write_uuid,
-                data[offset : offset + size],
-                step="printer command",
-                response=False,
-                timeout=self._write_timeout,
-            )
-            if offset + size < len(data):
-                await sleep(BLE_WRITE_CHUNK_DELAY)
 
     async def read_notify(self, timeout: float) -> bytes:
         """Every notification received so far, waiting up to ``timeout`` for the first.
@@ -648,6 +624,10 @@ class BLETransport(BaseTransport):
         always has every row before it.
         """
         size = 0 if response else self._coalesce_size()
+        if self.one_row_per_write and size >= len(data):
+            # A D101 (fw 3.15) kept only the last of the joined writes.
+            await self._paced_write(uuid, data)
+            return
         if self._pending and self._pending_uuid != uuid:
             # Buffered rows belong to another characteristic; send them there first.
             pending, self._pending = bytes(self._pending), bytearray()
@@ -740,13 +720,11 @@ class PrinterClient:
         *,
         transport: BaseTransport | None = None,
         heartbeat_payload: bytes | None = None,
-        plain_writes: bool = False,
     ):
         if transport is not None:
             self._transport = transport
         elif client is not None:
             self._transport = BLETransport(client)
-            self._transport.plain_writes = plain_writes
         else:
             raise ValueError("client or transport is required")
         self._packetbuf = bytearray()
@@ -852,7 +830,6 @@ class PrinterClient:
 
             if model == PrinterModel.D101:
                 await self._open_d101_session()
-                return await self.print_image_d101(**kwargs)
             if generation == PrintGeneration.OLD_D11 and model == PrinterModel.D11:
                 # Model id 512 covers two firmware families that BLE names cannot
                 # tell apart; niimbluelib uses the Connect result to choose.
@@ -1052,73 +1029,6 @@ class PrinterClient:
         self._require_print_ack(await self.end_page_print(), "page end")
         await self.wait_print_complete(copies=copies, require_page=True)
         self._require_print_ack(await self.end_print(), "print end")
-
-    async def print_image_d101(
-        self,
-        image: Image.Image,
-        density,
-        printhead_pixels: int | None = None,
-        label_type: int = 1,
-        density_min: int = 1,
-        density_max: int = 5,
-        copies: int = 1,
-        check_line: bool = False,
-    ):
-        """The D110 commands, with the row format and pacing proven on a D101.
-
-        Every inked row is its own full bitmap packet (no repeats, no indexed
-        rows), rows are paced, and PageEnd is repeated while it is refused.
-        """
-        _LOGGER.debug("print_image_d101")
-        self._require_print_ack(
-            await self.set_label_density(density, density_min, density_max),
-            "label density",
-        )
-        self._require_print_ack(await self.set_label_type(label_type), "label type")
-        self._require_print_ack(await self.start_print(), "print start")
-        self._require_print_ack(await self.allow_print_clear(), "print clear")
-        self._require_print_ack(await self.start_page_print(), "page start")
-        self._require_print_ack(
-            await self.set_page_size_v2(image.height, image.width), "page size"
-        )
-        self._require_print_ack(await self.set_quantity(copies), "copy count")
-        await self._send_plain_rows(image, printhead_pixels or 192)
-        await sleep(D101_PAGE_END_SETTLE)
-        for _ in range(D101_PAGE_END_TRIES):
-            await self._check_print_cancelled()
-            try:
-                packet = await self._transceive(
-                    RequestCodeEnum.END_PAGE_PRINT, b"\x01", timeout=1.0
-                )
-            except (PrinterTimeout, PrinterCommandUnsupported):
-                continue
-            if packet.data and packet.data[0]:
-                break
-            await sleep(0.2)
-        else:
-            raise PrinterError(PrinterErrorCodeEnum.PrinterBusy)
-        await self.wait_print_complete(copies=copies, require_page=True)
-        self._require_print_ack(await self.end_print(), "print end")
-
-    async def _send_plain_rows(self, image: Image.Image, head_pixels: int) -> None:
-        img = ImageOps.invert(image.convert("L")).convert("1")
-        rows = [img.crop((0, y, img.width, y + 1)).tobytes() for y in range(img.height)]
-        y = 0
-        while y < len(rows):
-            await self._check_print_cancelled()
-            if any(rows[y]):
-                counters = self._row_counter_bytes(rows[y], head_pixels)
-                await self.set_bitmap_row(
-                    struct.pack(">H3BB", y, *counters, 1), rows[y]
-                )
-                y += 1
-            else:
-                run = 1
-                while y + run < len(rows) and run < 255 and not any(rows[y + run]):
-                    run += 1
-                await self.set_empty_row(y, run)
-                y += run
-            await sleep(D101_ROW_DELAY)
 
     async def print_image_v5(
         self,
@@ -1484,10 +1394,12 @@ class PrinterClient:
         return 0
 
     async def _open_d101_session(self) -> None:
-        """Connect, heartbeat and roll tag, as in the sessions known to print.
+        """Connect, pause, then read heartbeat and roll tag before a job.
 
-        Best effort: the print itself reports failures.
+        Without this a D101 (fw 3.15) answers PageStart with DataError. Best
+        effort: a refusal shows up in the print itself.
         """
+        self._transport.one_row_per_write = True
         await self.connect_negotiate()
         await sleep(D101_CONNECT_SETTLE)
         for read in (self.heartbeat, self.get_rfid):
