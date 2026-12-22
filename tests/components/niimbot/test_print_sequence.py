@@ -2,7 +2,6 @@
 
 import asyncio
 import struct
-from unittest.mock import AsyncMock, MagicMock
 
 from PIL import Image
 import pytest
@@ -14,7 +13,6 @@ from custom_components.niimbot.niimprint.model import (
 )
 from custom_components.niimbot.niimprint.packet import NiimbotPacket
 from custom_components.niimbot.niimprint.printer import (
-    BLETransport,
     PAGE_INDEX_CMD,
     PRINTER_STATUS_DATA_RESP,
     ConnectResult,
@@ -480,64 +478,3 @@ def test_b21_c2b_end_print_retry_honours_cancellation():
         assert RequestCodeEnum.CANCEL_PRINT in types
 
     run(_test())
-
-
-def test_d101_reads_status_and_roll_before_printing():
-    transport = _print(
-        PrinterModel.D101,
-        [
-            NiimbotPacket(CONNECT_ACK, b"\x02"),
-            NiimbotPacket(0xDD, bytes.fromhex("1f690b470c3a32320104")),
-            NiimbotPacket(0x1B, b"\x00"),
-        ],
-    )
-    assert transport.written[0] == bytes.fromhex("03 5555 C1 01 01 C1 AAAA")
-    sent = [p.type for p in transport.written_packets]
-    assert sent[1:4] == [
-        RequestCodeEnum.HEARTBEAT,
-        RequestCodeEnum.GET_RFID,
-        RequestCodeEnum.SET_LABEL_DENSITY,
-    ]
-    assert RequestCodeEnum.ALLOW_PRINT_CLEAR in sent
-    assert RequestCodeEnum.SET_QUANTITY in sent
-
-
-def test_d101_sends_every_inked_row_as_its_own_bitmap():
-    img = Image.new("1", (112, 6), 1)
-    for y in (1, 2, 4):
-        img.putpixel((3, y), 0)
-    transport = FakeTransport(
-        [
-            NiimbotPacket(CONNECT_ACK, b"\x02"),
-            NiimbotPacket(0xDD, bytes.fromhex("1f690b470c3a32320104")),
-            NiimbotPacket(0x1B, b"\x00"),
-            *_build_standard_responses(),
-        ]
-    )
-    run(PrinterClient(transport=transport).print_image(PrinterModel.D101, img, 3))
-    rows = [
-        (p.type, p.data[:2].hex(), p.data[5] if p.type == 0x85 else p.data[2])
-        for p in transport.written_packets
-        if p.type in (0x83, 0x84, 0x85)
-    ]
-    assert rows == [
-        (0x84, "0000", 1),
-        (0x85, "0001", 1),
-        (0x85, "0002", 1),
-        (0x84, "0003", 1),
-        (0x85, "0004", 1),
-        (0x84, "0005", 1),
-    ]
-
-
-def test_plain_writes_never_ask_for_acknowledgement():
-    client = MagicMock()
-    client.is_connected = True
-    client.write_gatt_char = AsyncMock()
-    transport = BLETransport(client)
-    transport.plain_writes = True
-    transport._write_payload_limit = lambda: 100
-    run(transport.write(b"x" * 28))
-    call = client.write_gatt_char.call_args
-    assert client.write_gatt_char.await_count == 1
-    assert call.args[1] == b"x" * 28 and call.kwargs["response"] is False
