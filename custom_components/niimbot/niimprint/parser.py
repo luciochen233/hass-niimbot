@@ -456,7 +456,9 @@ class NiimbotDevice:
         # rows go out in 20-byte writes (#190). A no-op on other backends.
         await acquire_mtu(self.client)
         self._printer = PrinterClient(
-            self.client, heartbeat_payload=self._heartbeat_payload
+            self.client,
+            heartbeat_payload=self._heartbeat_payload,
+            plain_writes=(self._ble_name or "").upper().startswith("D101"),
         )
         try:
             await self._timed("subscribe", self._printer.start_notify())
