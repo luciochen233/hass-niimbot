@@ -480,10 +480,21 @@ def test_b21_c2b_end_print_retry_honours_cancellation():
     run(_test())
 
 
-def test_d101_connects_then_uses_d110_sequence():
-    transport = _print(PrinterModel.D101, [NiimbotPacket(CONNECT_ACK, b"\x02")])
-    assert len(_connect_writes(transport)) == 1
+def test_d101_reads_status_and_roll_before_printing():
+    transport = _print(
+        PrinterModel.D101,
+        [
+            NiimbotPacket(CONNECT_ACK, b"\x02"),
+            NiimbotPacket(0xDD, bytes.fromhex("1f690b470c3a32320104")),
+            NiimbotPacket(0x1B, b"\x00"),
+        ],
+    )
     assert transport.written[0] == bytes.fromhex("03 5555 C1 01 01 C1 AAAA")
     sent = [p.type for p in transport.written_packets]
+    assert sent[1:4] == [
+        RequestCodeEnum.HEARTBEAT,
+        RequestCodeEnum.GET_RFID,
+        RequestCodeEnum.SET_LABEL_DENSITY,
+    ]
     assert RequestCodeEnum.ALLOW_PRINT_CLEAR in sent
     assert RequestCodeEnum.SET_QUANTITY in sent

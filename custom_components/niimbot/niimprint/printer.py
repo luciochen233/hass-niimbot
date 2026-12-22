@@ -821,8 +821,7 @@ class PrinterClient:
                 )
 
             if model == PrinterModel.D101:
-                # Without Connect, fw 3.15 answers PageStart with DataError.
-                await self.connect_negotiate()
+                await self._open_d101_session()
             if generation == PrintGeneration.OLD_D11 and model == PrinterModel.D11:
                 # Model id 512 covers two firmware families that BLE names cannot
                 # tell apart; niimbluelib uses the Connect result to choose.
@@ -1385,6 +1384,19 @@ class PrinterClient:
         if n >= 302:
             return 5
         return 0
+
+    async def _open_d101_session(self) -> None:
+        """Connect, heartbeat and roll tag, as in the sessions known to print.
+
+        A D101 (fw 3.15) answered PageStart with DataError when a print followed
+        the connection directly. Best effort: the print itself reports failures.
+        """
+        await self.connect_negotiate()
+        for read in (self.heartbeat, self.get_rfid):
+            try:
+                await read()
+            except (PrinterTimeout, PrinterCommandUnsupported, PrinterError) as err:
+                _LOGGER.debug("D101 session read skipped: %s", type(err).__name__)
 
     async def connect_negotiate(self) -> ConnectResult | None:
         """Best-effort Connect (0xC1) handshake; None when unanswered or unknown."""
